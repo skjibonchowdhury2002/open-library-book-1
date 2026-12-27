@@ -1,0 +1,176 @@
+name: Build Android AAB (Release)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      zip_name:
+        description: 'Optional ZIP filename in repo or release (e.g. Open_Library_Book_User_App.zip or project.zip)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build-aab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate / Extract Android project
+        env:
+          INPUT_ZIP_NAME: ${{ github.event.inputs.zip_name }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          WORK_ROOT="${RUNNER_TEMP}/android-build-work"
+          EXTRACT_DIR="${WORK_ROOT}/extracted"
+          mkdir -p "$WORK_ROOT" "$EXTRACT_DIR"
+
+          ZIP_FILE=""
+          if [ -n "$INPUT_ZIP_NAME" ] && [ -f "${GITHUB_WORKSPACE}/${INPUT_ZIP_NAME}" ]; then
+            ZIP_FILE="${GITHUB_WORKSPACE}/${INPUT_ZIP_NAME}"
+          elif [ -f "${GITHUB_WORKSPACE}/Open_Library_Book_User_App.zip" ]; then
+            ZIP_FILE="${GITHUB_WORKSPACE}/Open_Library_Book_User_App.zip"
+          elif [ -f "${GITHUB_WORKSPACE}/project.zip" ]; then
+            ZIP_FILE="${GITHUB_WORKSPACE}/project.zip"
+          fi
+
+          if [ -n "$ZIP_FILE" ]; then
+            unzip -o "$ZIP_FILE" -d "$EXTRACT_DIR"
+          else
+            RELEASE_DIR="${WORK_ROOT}/release"
+            mkdir -p "$RELEASE_DIR"
+            PATTERN="${INPUT_ZIP_NAME:-*.zip}"
+            gh release download --repo "$REPO" --pattern "$PATTERN" --dir "$RELEASE_DIR"
+            REL_ZIP="$(find "$RELEASE_DIR" -maxdepth 1 -type f -iname "*.zip" | head -n 1)"
+            unzip -o "$REL_ZIP" -d "$EXTRACT_DIR"
+          fi
+
+          FOUND_ROOT="$(find "$EXTRACT_DIR" -name "settings.gradle.kts" -type f | head -n 1 | xargs -r dirname)"
+          if [ -z "$FOUND_ROOT" ]; then
+            echo "::error::settings.gradle.kts not found inside ZIP."
+            exit 1
+          fi
+
+          FINAL_DIR="${WORK_ROOT}/project"
+          rm -rf "$FINAL_DIR"
+          mkdir -p "$FINAL_DIR"
+          cp -a "${FOUND_ROOT}/." "$FINAL_DIR/"
+          echo "PROJECT_DIR=$FINAL_DIR" >> "$GITHUB_ENV"
+
+      - name: Verify Android project root structure
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          for path in \
+            "settings.gradle.kts" \
+            "build.gradle.kts" \
+            "gradle/libs.versions.toml" \
+            "app/build.gradle.kts" \
+            "app/src/main/AndroidManifest.xml"; do
+            if [ ! -e "$path" ]; then
+              echo "::error::Missing required file: $path"
+              exit 1
+            fi
+          done
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Android SDK (API 36.1 & Build-Tools 36.0.0)
+        uses: android-actions/setup-android@v3
+
+      - name: Install required Android SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platform-tools" "platforms;android-36.1" "build-tools;36.0.0"
+
+      - name: Set up Gradle (with caching)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Make gradlew executable
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          sed -i 's/\r$//' ./gradlew
+          chmod +x ./gradlew
+
+      - name: Prepare .env for Secrets Gradle Plugin
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          if [ ! -f ".env" ] && [ -f ".env.example" ]; then
+            cp .env.example .env
+          elif [ ! -f ".env" ] && [ ! -f ".env.example" ]; then
+            touch .env .env.example
+          fi
+
+      - name: Restore google-services.json (from Secret if provided)
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > app/google-services.json
+            echo "Restored app/google-services.json from GitHub Secret."
+          elif [ ! -f "app/google-services.json" ]; then
+            echo "::warning::app/google-services.json not found."
+          fi
+
+      - name: Configure Release Signing Keystore
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KEYSTORE_FILE="${PROJECT_DIR}/my-upload-key.jks"
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Using temporary CI keystore. Do NOT upload to Google Play Console!"
+            TEMP_PASS="tempci123456"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_FILE" \
+              -alias upload \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 365 \
+              -storepass "$TEMP_PASS" \
+              -keypass "$TEMP_PASS" \
+              -dname "CN=CI Temp Build,O=OpenLibraryBook,C=US"
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Release App Bundle (.aab)
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3g"
+        run: ./gradlew :app:bundleRelease --no-daemon --stacktrace
+
+      - name: Upload AAB Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-library-book-user-app-release-aab
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Clean up temporary signing files
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/android-build-work/project/my-upload-key.jks"
