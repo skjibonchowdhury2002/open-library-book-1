@@ -49,8 +49,8 @@ jobs:
             RELEASE_DIR="${WORK_ROOT}/release"
             mkdir -p "$RELEASE_DIR"
             PATTERN="${INPUT_ZIP_NAME:-*.zip}"
-            gh release download --repo "$REPO" --pattern "$PATTERN" --dir "$RELEASE_DIR"
-            REL_ZIP="$(find "$RELEASE_DIR" -maxdepth 1 -type f -iname "*.zip" | head -n 1)"
+            gh release download "$REPO" --pattern "$PATTERN" --dir "$RELEASE_DIR"
+            REL_ZIP="$(find "$RELEASE_DIR" -maxdepth 1 -type f -name '*.zip' | head -n 1)"
             unzip -o "$REL_ZIP" -d "$EXTRACT_DIR"
           fi
 
@@ -87,13 +87,16 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Set up Android SDK (API 36.1 & Build-Tools 36.0.0)
+      - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          api-level: 36
+          build-tools: 35.0.0
 
       - name: Install required Android SDK packages
         run: |
           yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platform-tools" "platforms;android-36.1" "build-tools;36.0.0"
+          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;35.0.0"
 
       - name: Set up Gradle (with caching)
         uses: gradle/actions/setup-gradle@v4
@@ -123,54 +126,4 @@ jobs:
           if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
             printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > app/google-services.json
             echo "Restored app/google-services.json from GitHub Secret."
-          elif [ ! -f "app/google-services.json" ]; then
-            echo "::warning::app/google-services.json not found."
           fi
-
-      - name: Configure Release Signing Keystore
-        working-directory: ${{ env.PROJECT_DIR }}
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          KEYSTORE_FILE="${PROJECT_DIR}/my-upload-key.jks"
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
-            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
-            echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
-          else
-            echo "::warning::Using temporary CI keystore. Do NOT upload to Google Play Console!"
-            TEMP_PASS="tempci123456"
-            keytool -genkeypair -v \
-              -keystore "$KEYSTORE_FILE" \
-              -alias upload \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 365 \
-              -storepass "$TEMP_PASS" \
-              -keypass "$TEMP_PASS" \
-              -dname "CN=CI Temp Build,O=OpenLibraryBook,C=US"
-            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
-            echo "STORE_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
-          fi
-
-      - name: Build Release App Bundle (.aab)
-        working-directory: ${{ env.PROJECT_DIR }}
-        env:
-          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3g"
-        run: ./gradlew :app:bundleRelease --no-daemon --stacktrace
-
-      - name: Upload AAB Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: open-library-book-user-app-release-aab
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/bundle/release/*.aab
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Clean up temporary signing files
-        if: always()
-        run: rm -f "${RUNNER_TEMP}/android-build-work/project/my-upload-key.jks"
